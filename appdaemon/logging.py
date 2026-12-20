@@ -1,6 +1,7 @@
-import copy
 import datetime
+import json
 import logging
+import re
 import sys
 import traceback
 import uuid
@@ -11,11 +12,20 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 from .appdaemon import AppDaemon
 from .utils.functools import _sanitize_kwargs
-from .utils.misc import Singleton
+from .utils.misc import Singleton, callback_kwargs_metadata
+from .utils.misc import deepcopy as ad_deepcopy
 from .utils.threading import run_in_executor
 
 if TYPE_CHECKING:
     from .adapi import ADAPI
+
+
+def configure_utf8_streams() -> None:
+    """Configure standard output streams to encode log messages as UTF-8."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8")
 
 
 class DuplicateFilter(logging.Filter):
@@ -47,12 +57,13 @@ class DuplicateFilter(logging.Filter):
             return True
         current_log = (record.module, record.levelno, record.msg, record.args)
         if current_log != self.last_log:
+            if self.filtering is True:
+                # After a periodic notice, current_count holds only the repeats since that notice
+                count = self.current_count - self.threshold + 1 if self.first_time else self.current_count
+                if count > 0:
+                    self.logger.log(self.last_log[1], "Previous message repeated %s times", count)
             self.last_log = current_log
             result = True
-            if self.filtering is True:
-                record.msg = "Previous message repeated %s times"
-                record.args = (self.current_count - self.threshold + 1,)
-                result = record
             self.current_count = 0
             self.filtering = False
             self.start_time = None
@@ -86,6 +97,54 @@ class DuplicateFilter(logging.Filter):
                     self.last_log_time = datetime.datetime.now()
                 self.current_count += 1
         return result
+
+
+class SyslogLevelPrefixFormatter(logging.Formatter):
+    """Prefixes each line from another formatter with its syslog priority (``<N>``), as read by systemd-journald and similar collectors."""
+
+    line_max = 48 * 1024
+    """journald's default ``LineMax``, in bytes."""
+
+    def __init__(self, formatter: logging.Formatter):
+        super().__init__()
+        self.formatter = formatter
+
+    @staticmethod
+    def priority(levelno: int) -> int:
+        """Returns the syslog priority for a logging level; levels between the standard ones round down to the less severe."""
+        if levelno >= logging.CRITICAL:
+            return 2
+        if levelno >= logging.ERROR:
+            return 3
+        if levelno >= logging.WARNING:
+            return 4
+        if levelno >= logging.INFO:
+            return 6
+        return 7
+
+    def format(self, record):
+        # journald starts a new entry at every newline and NUL, and after LineMax bytes, and reads each entry's prefix on its own
+        prefix = f"<{self.priority(record.levelno)}>"
+        parts = re.split(r"([\n\0])", self.formatter.format(record))
+        return "".join(part if i % 2 else self._prefix_chunks(prefix, part) for i, part in enumerate(parts))
+
+    def _prefix_chunks(self, prefix: str, line: str) -> str:
+        """Returns the line prefixed, broken with newlines into chunks journald won't split, each with the prefix."""
+        # A chunk and its prefix must be shorter than LineMax, or journald splits before reaching the newline after it
+        size = self.line_max - len(prefix) - 1
+        if len(line) <= size // 4:  # a character is at most 4 bytes in UTF-8
+            return prefix + line
+        data = line.encode("utf-8", "surrogatepass")
+        chunks = []
+        start = 0
+        while True:
+            end = min(start + size, len(data))
+            while end < len(data) and data[end] & 0xC0 == 0x80:  # don't split a multi-byte character
+                end -= 1
+            chunks.append(prefix + data[start:end].decode("utf-8", "surrogatepass"))
+            if end == len(data):
+                return "\n".join(chunks)
+            start = end
 
 
 class AppNameFormatter(logging.Formatter):
@@ -129,6 +188,33 @@ class AppNameFormatter(logging.Formatter):
         return result
 
 
+class JSONFormatter(AppNameFormatter):
+    """Formats each record as a single-line JSON object, for log collectors that parse structured logs."""
+
+    def __init__(self, now: Callable[[], datetime.datetime], datefmt=None):
+        super().__init__(fmt="{message}", datefmt=datefmt, style="{")
+        self.now = now
+
+    def format(self, record):
+        # The parent fills in appname, message, asctime and exc_text on the record
+        super().format(record)
+        timestamp = self.now()
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.astimezone()
+        entry = {
+            "timestamp": timestamp.isoformat(),
+            "level": record.levelname,
+            "app": record.appname,
+            "logger": record.name,
+            "message": record.message,
+        }
+        if record.exc_text:
+            entry["exception"] = record.exc_text
+        if record.stack_info:
+            entry["stack_info"] = self.formatStack(record.stack_info)
+        return json.dumps(entry, ensure_ascii=False)
+
+
 class LogSubscriptionHandler(StreamHandler):
     """Handle apps that subscribe to logs.
 
@@ -170,11 +256,11 @@ class LogSubscriptionHandler(StreamHandler):
                     },
                 )
         except Exception:
-            logger.warning("-" * 60)
-            logger.warning("Unexpected error occurred in LogSubscriptionHandler.emit()")
-            logger.warning("-" * 60)
-            logger.warning(traceback.format_exc())
-            logger.warning("-" * 60)
+            logger.error("-" * 60)
+            logger.error("Unexpected error occurred in LogSubscriptionHandler.emit()")
+            logger.error("-" * 60)
+            logger.error(traceback.format_exc())
+            logger.error("-" * 60)
 
 
 class Logging(metaclass=Singleton):
@@ -197,6 +283,7 @@ class Logging(metaclass=Singleton):
     }
 
     def __init__(self, config: Optional[Dict] = None, log_level: str = "INFO"):
+        configure_utf8_streams()
         self.AD = None
         self.tz = None
 
@@ -288,7 +375,13 @@ class Logging(metaclass=Singleton):
         for log in self.config:
             args = self.config[log]
             if "alias" not in args:
-                formatter = AppNameFormatter(fmt=args["format"], datefmt=args["date_format"], style="{")
+                output_format = args.get("output_format", "text")
+                if output_format == "text":
+                    formatter = AppNameFormatter(fmt=args["format"], datefmt=args["date_format"], style="{")
+                elif output_format == "json":
+                    formatter = JSONFormatter(now=self.current_time, datefmt=args["date_format"])
+                else:
+                    raise ValueError(f"Invalid output_format '{output_format}' for log '{log}', expected 'text' or 'json'")
                 args["formatter"] = formatter
                 formatter.formatTime = self.get_time
                 logger = logging.getLogger(args["name"])
@@ -303,26 +396,24 @@ class Logging(metaclass=Singleton):
                 args["logger"] = logger
                 logger.setLevel(args.get("level", log_level if log_level is not None else "INFO"))
                 logger.propagate = False
+                level_prefix = args.get("level_prefix")
+                if level_prefix not in (None, "syslog"):
+                    raise ValueError(f"Invalid level_prefix '{level_prefix}' for log '{log}', expected 'syslog'")
+                if level_prefix is not None and args["filename"] not in ("STDOUT", "STDERR"):
+                    raise ValueError(f"level_prefix is only supported for logs written to STDOUT or STDERR, not log '{log}'")
                 if args["filename"] == "STDOUT":
                     handler = logging.StreamHandler(stream=sys.stdout)
                 elif args["filename"] == "STDERR":
-                    handler = logging.StreamHandler(stream=sys.stdout)
+                    handler = logging.StreamHandler(stream=sys.stderr)
                 else:
                     handler = RotatingFileHandler(
                         args["filename"],
                         maxBytes=args["log_size"],
                         backupCount=args["log_generations"],
+                        encoding="utf-8",
                     )
                 self.config[log]["handler"] = handler
-                handler.setFormatter(formatter)
-                logger.addFilter(
-                    DuplicateFilter(
-                        logger,
-                        args["filter_threshold"],
-                        args["filter_repeat_delay"],
-                        args["filter_timeout"],
-                    )
-                )
+                handler.setFormatter(formatter if level_prefix is None else SyslogLevelPrefixFormatter(formatter))
                 logger.addHandler(handler)
 
         # Setup any aliases
@@ -359,14 +450,16 @@ class Logging(metaclass=Singleton):
             self.logger.debug("  generations: %s", self.config[log]["log_generations"])
             self.logger.debug("  format:      %s", self.config[log]["format"])
 
+    def current_time(self) -> datetime.datetime:
+        """Returns the time to stamp log records with, following AppDaemon's clock (time travel) and time zone."""
+        if self.AD is not None and self.AD.sched is not None and not self.AD.sched.is_realtime():
+            return self.AD.sched.get_now_sync().astimezone(self.tz)
+        if self.tz is not None:
+            return datetime.datetime.now(datetime.timezone.utc).astimezone(self.tz)
+        return datetime.datetime.now()
+
     def get_time(logger, record, format=None):
-        if logger.AD is not None and logger.AD.sched is not None and not logger.AD.sched.is_realtime():
-            ts = logger.AD.sched.get_now_sync().astimezone(logger.tz)
-        else:
-            if logger.tz is not None:
-                ts = datetime.datetime.now(datetime.timezone.utc).astimezone(logger.tz)
-            else:
-                ts = datetime.datetime.now()
+        ts = logger.current_time()
         if format is not None:
             return ts.strftime(format)
         else:
@@ -392,7 +485,7 @@ class Logging(metaclass=Singleton):
             if not self.is_alias(log):
                 lh = LogSubscriptionHandler(self.AD, log)
                 lh.setFormatter(self.config[log]["formatter"])
-                lh.setLevel(logging.INFO)
+                lh.setLevel(logging.NOTSET)
                 self.config[log]["logger"].addHandler(lh)
 
     # Logger Objects
@@ -511,8 +604,9 @@ class Logging(metaclass=Singleton):
         level: str | int,
         pin: bool | None = None,
         pin_thread: int | None = None,
+        log: str | None = None,
         **kwargs
-    ) -> list[str] | None:
+    ) -> list[str]:
         """Adds a callback for log which is called internally by apps.
 
         Args:
@@ -520,10 +614,11 @@ class Logging(metaclass=Singleton):
             name (str): Name of the app.
             callback (Callable): Callback function.
             level (str | int): Log level
+            log (str, optional): Log type to listen to. If omitted, listen to all logs.
             **kwargs: List of values to filter on, and additional arguments to pass to the callback.
 
         Returns:
-            ``None`` or a list of the callback handles, 1 for each logging level above the one given
+            A list of callback handles, one for each logging level at or above the given level.
 
         """
         pin_app, pin_thread =self.AD.threading.determine_thread(name, pin, pin_thread)
@@ -540,7 +635,9 @@ class Logging(metaclass=Singleton):
             for thislevel in self.log_levels:
                 if self.log_levels[thislevel] >= self.log_levels[level]:
                     handle = uuid.uuid4().hex
-                    cb_kwargs = copy.deepcopy(kwargs)
+                    cb_kwargs = ad_deepcopy(kwargs)
+                    if log is not None:
+                        cb_kwargs["log"] = log
                     cb_kwargs["level"] = thislevel
                     self.AD.callbacks.callbacks[name][handle] = {
                         "name": name,
@@ -581,7 +678,7 @@ class Logging(metaclass=Singleton):
                             "pinned_thread": pin_thread,
                             "fired": 0,
                             "executed": 0,
-                            "kwargs": cb_kwargs,
+                            "kwargs": callback_kwargs_metadata(cb_kwargs),
                         },
                     )
 

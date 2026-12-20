@@ -407,9 +407,13 @@ The directives are as follows:
    will default to 3 files.
 - ``format`` (optional) Format string for the log file - standard `str.format() logger format <https://docs.python.org/3.6/library/string.html#format-string-syntax>`__
 - ``date_format`` (optional) - Format string to specify how the date is rendered in standard `datetime strftime() format <https://docs.python.org/3.6/library/datetime.html#strftime-strptime-behavior>`__
+- ``output_format`` (optional) - ``text`` (the default) writes each line using ``format``. ``json`` writes one JSON object per line instead, for log collectors that parse structured logs; ``format`` and ``date_format`` don't apply to it. See below for the fields.
 - ``filter_threshold`` (optional) - number of repetitions of a log line allowed before filtering starts (default is 1). Setting ``filter_threshold`` to zero will turn off log filtering entirely - since AppDaemon relies on this mechanism internally to prevent certain types of log loops, this is not recommended.
 - ``filter_timeout`` (optional) - timeout for log filtering. Duplicate log entries that are output less frequently than this value will not have filtering applied (default is 0.9 seconds)
 - ``filter_repeat_delay`` (optional) - when filtering, repeating messages will be printed out periodically every ``filter_repeat_delay`` seconds (default is 5 seconds)
+- ``level_prefix`` (optional) - set to ``syslog`` to start each line with its syslog priority: ``<2>`` for CRITICAL, ``<3>`` ERROR, ``<4>`` WARNING, ``<6>`` INFO and ``<7>`` DEBUG (custom levels use the nearest standard level below them).
+  This lets systemd-journald (``SyslogLevelPrefix=``, on by default for a service's output) and similar collectors record the real level of each line. journald starts a new entry at each newline or NUL character, and after ``LineMax`` bytes, so each of those parts is prefixed: every line of a traceback carries the level, and a line longer than journald's default ``LineMax`` (48K) is broken there.
+  Only valid when ``filename`` is ``STDOUT`` or ``STDERR``. Log callbacks receive lines without the prefix.
 
 Note: Filter parameters are set globally, but are applied to individual apps and modules within AppDaemon. This means that log messages interspersed from different apps or from AppDaemon itself even though different, will not reset the filtering of log messages from an individual app if they carry on repeating.
 
@@ -431,6 +435,16 @@ Note that the AppDaemon logs use an enhanced formatter that allows interpolation
   {asctime} {levelname} {appname:<20}: {message}
 
 AppDaemon's default time format is ``%Y-%m-%d %H:%M:%S.%f%z``.
+
+With ``output_format: json``, each line is a JSON object like this:
+
+.. code:: json
+
+    {"timestamp": "2025-06-20T08:30:15.123456-04:00", "level": "INFO", "app": "hello_world", "logger": "AppDaemon.hello_world", "message": "Hello from AppDaemon"}
+
+``timestamp`` is ISO 8601 with a UTC offset and, like ``{asctime}``, follows AppDaemon's time zone and time travel. ``app`` is the same value as ``{appname}``.
+When an exception is logged, its traceback is added as ``exception``, and a requested stack trace as ``stack_info``, so a record never spans more than one line.
+Logs that alias ``main_log`` by default (``access_log`` and ``diag_log``) use its output format unless they are configured themselves, and the ``formatted_message`` passed to log callbacks is the JSON line.
 
 -  ``total_threads`` (optional) - the number of dedicated worker threads to create for
    running the apps. Normally, AppDaemon will create enough threads to provide one per app, or default to 10 if app pinning is turned off. Setting this to a value will turn off automatic thread management.
@@ -915,6 +929,128 @@ AD's internal web server. This can range from images, videos, html pages and the
 
 The above configuration assumes that the user has a folder, that has stored within it video clips from like cameras. To access
 the videos stored in the video_clip folder via a browser or Dashboard, the url can be used ``http://AD_IP:Port/local/videos/<video to be accessed>``. Like wise, the pictures can be accessed using ``http://AD_IP:Port/local/pictures/<picture to be accessed>``. Using this directive does support the use of relative paths.
+
+Health Endpoints
+^^^^^^^^^^^^^^^^
+
+The HTTP component serves two health endpoints at the root of the URL, for use by container orchestrators and
+monitoring tools. They are available whenever the ``http`` component is configured, regardless of whether the API, the admin interface
+or HADashboard are enabled. They take precedence over HADashboard, so a dashboard named ``livez`` or ``readyz`` is no longer reachable.
+
+``GET /livez``
+    Whether the AppDaemon process is alive and not wedged. It returns ``503`` only when the utility loop has made no progress for
+    300 seconds (or ten times ``utility_delay``, if that is larger) plus the ``refresh_timeout`` of each enabled plugin, since the loop
+    can wait that long for the plugins' state refreshes. Progress is the utility loop finishing an iteration or any app
+    finishing its ``initialize()`` (successfully or not), wherever that was triggered from, such as a reload, an API restart or a plugin
+    reconnect. A long reload of many apps is therefore not a stall.
+
+    A single ``initialize()`` that never returns is a stall, deliberately: it blocks the utility loop, so no app reloads, plugin state
+    refreshes or thread checks happen until it returns. The check names the app. A restart only helps if the hang is not deterministic;
+    an app that always hangs will keep restarting under an orchestrator, with whatever backoff it applies, until the app is fixed.
+
+    It never depends on a plugin: restarting AppDaemon does not fix an outage of Home Assistant, an MQTT broker or anything else it
+    connects to.
+
+``GET /readyz``
+    Whether AppDaemon is doing its job. It returns ``503`` until startup has completed (plugins ready, apps initialized), while AppDaemon
+    is stopping, and whenever a configured, enabled plugin is not connected and ready. Each enabled plugin is its own
+    ``plugin:<name>`` check, named as in the ``plugins`` section (``HASS`` and ``MQTT`` in the examples below); with no plugins
+    configured, only startup and apps are checked.
+
+    Apps that failed produce only a ``warn``, so a broken user app does not get the instance pulled by an orchestrator. ``apps:failed``
+    counts apps in the ``initialize_error`` and ``compile_error`` states, not apps that were not started because a dependency
+    is not running.
+
+The HTTP status code is the verdict: ``200`` for ``pass`` and ``warn``, ``503`` for ``fail``. The body follows the
+`IETF health check draft <https://datatracker.ietf.org/doc/html/draft-inadarei-api-health-check>`__ with the content type
+``application/health+json``. ``/livez`` reports a single check, ``utility:lastProgress``, whose ``observedValue`` is the time since
+the last progress in seconds.
+
+If a ``password`` is configured for the HTTP component, requests without valid credentials (the same ``x-ad-access`` header,
+``api_password`` query parameter or dashboard cookie the API accepts) only receive the status code and ``{"status": ...}``; the ``checks``
+detail is omitted. When no password is configured, the detail is always included, as with the API.
+
+Example responses
+'''''''''''''''''
+
+The server decides what counts as stuck (see the thresholds above). How patient a probe is before acting on a failure is the client's
+setting (``failureThreshold`` in Kubernetes, ``retries`` in Compose). Clients that read the JSON can also apply their own threshold
+to ``observedValue``.
+
+``/readyz``, passing, with valid credentials or no password configured:
+
+.. code:: json
+
+    {
+      "status": "pass",
+      "checks": {
+        "appdaemon:startup": [{"status": "pass", "observedValue": true, "time": "2026-11-06T10:07:23+00:00"}],
+        "plugin:HASS": [{"status": "pass", "observedValue": "connected", "time": "2026-11-06T10:07:23+00:00"}],
+        "plugin:MQTT": [{"status": "pass", "observedValue": "connected", "time": "2026-11-06T10:07:23+00:00"}],
+        "apps:failed": [{"status": "pass", "observedValue": 0, "time": "2026-11-06T10:07:23+00:00"}]
+      }
+    }
+
+``/readyz``, a user app failed to initialize (HTTP ``200``):
+
+.. code:: json
+
+    {
+      "status": "warn",
+      "checks": {
+        "appdaemon:startup": [{"status": "pass", "observedValue": true, "time": "2026-11-06T10:07:23+00:00"}],
+        "plugin:HASS": [{"status": "pass", "observedValue": "connected", "time": "2026-11-06T10:07:23+00:00"}],
+        "apps:failed": [{"status": "warn", "observedValue": 1, "time": "2026-11-06T10:07:23+00:00", "output": "failed: living_room_lights"}]
+      }
+    }
+
+``/readyz``, one plugin disconnected, here ``MQTT`` (HTTP ``503``):
+
+.. code:: json
+
+    {
+      "status": "fail",
+      "checks": {
+        "appdaemon:startup": [{"status": "pass", "observedValue": true, "time": "2026-11-06T10:07:23+00:00"}],
+        "plugin:HASS": [{"status": "pass", "observedValue": "connected", "time": "2026-11-06T10:07:23+00:00"}],
+        "plugin:MQTT": [{"status": "fail", "observedValue": "disconnected", "time": "2026-11-06T10:07:23+00:00", "output": "plugin is not connected and ready"}],
+        "apps:failed": [{"status": "pass", "observedValue": 0, "time": "2026-11-06T10:07:23+00:00"}]
+      }
+    }
+
+``/livez``, an app's ``initialize()`` never returned (HTTP ``503``):
+
+.. code:: json
+
+    {
+      "status": "fail",
+      "checks": {
+        "utility:lastProgress": [{"status": "fail", "observedValue": 342.0, "observedUnit": "s", "time": "2026-11-06T10:07:53+00:00", "output": "no progress in 342s; app 'slow_app' has been initializing since 2026-11-06T10:02:11+00:00"}]
+      }
+    }
+
+Any request without valid credentials when a password is configured gets only the status (HTTP ``200`` here, ``503`` on ``fail``):
+
+.. code:: json
+
+    {"status": "pass"}
+
+To use ``/livez`` as a Docker Compose health check (the image includes ``curl`` for this):
+
+.. code:: yaml
+
+    services:
+      appdaemon:
+        image: acockburn/appdaemon:latest
+        healthcheck:
+          test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:5050/livez"]
+          interval: 30s
+          timeout: 5s
+          retries: 3
+          start_period: 60s
+
+This only works when the ``http`` component is configured, and the port must match the one in ``url``. The image does not define
+a ``HEALTHCHECK`` of its own.
 
 Configuring the Dashboard
 -------------------------
